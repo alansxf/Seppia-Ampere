@@ -7,6 +7,7 @@
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/gdn/tree_plan.h"
 
 #include <cuda_bf16.h>
 
@@ -22,11 +23,11 @@ using namespace seppia::test::l0;
 
 namespace {
 
-kernels::TreeSpec make_branching_tree(const std::array<int8_t, 8>& parent) {
+kernels::TreeSpec make_branching_tree(const std::array<int8_t, 8>& parent, int n) {
     kernels::TreeSpec ts{};
-    ts.num_nodes = 8;
+    ts.num_nodes = n;
     int max_dep = 0;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < n; ++i) {
         ts.parent[i] = parent[static_cast<std::size_t>(i)];
         ts.tokens[i] = 10 + i;
         if (i == 0) {
@@ -62,7 +63,14 @@ float max_abs_diff_f32(const std::vector<float>& a, const std::vector<float>& b)
     return m;
 }
 
-bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
+bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng, int mode = -1,
+                                      std::vector<unsigned char>* trace = nullptr) {
+    auto record = [&](const auto& values) {
+        if (!trace) return;
+        const auto* p = reinterpret_cast<const unsigned char*>(values.data());
+        trace->insert(trace->end(), p, p + values.size() * sizeof(values[0]));
+    };
+    DeviceArray<kernels::gdn::GdnTreePlan> plan(std::vector<kernels::gdn::GdnTreePlan>(1));
     kernels::gdn::Shape shape{};
     shape.k_heads = 4;
     shape.v_heads = 8;
@@ -135,18 +143,25 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
     banks.cur_bank_dev = d_cur_bank.get();
     banks.prev_tree_commit = d_prev_tc.get();
 
-    const std::array<std::array<int8_t, 8>, 4> parents = {{
+    std::array<std::array<int8_t, 8>, 4> parents = {{
         {-1, 0, 1, 2, 0, 4, 5, 4},
         {-1, 0, 1, 1, 0, 4, 5, 6},
         {-1, 0, 1, 2, 3, 4, 5, 6},
         {-1, 0, 1, 0, 3, 4, 0, 6},
     }};
-    const std::array<std::vector<int>, 4> accepted_paths = {{
+    std::array<std::vector<int>, 4> accepted_paths = {{
         {0, 4, 5, 6},
         {0, 4, 5},
         {0},
         {0, 3, 4, 5},
     }};
+    if (mode >= 0) {
+        // Change widths on consecutive rounds and exercise all three stack slots.
+        parents[0] = {-1, 0, 1, 1, 0, -1, -1, -1};
+        parents[1] = {-1, 0, 1, 2, 2, 1, 0, 6};
+        accepted_paths[0] = {0, 1, 3};
+        accepted_paths[1] = {0, 1, 2, 4};
+    }
 
     bool ok = true;
     int cur_bank = 0;
@@ -161,7 +176,8 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
         DeviceArray<__nv_bfloat16> d_a(h_a);
         DeviceArray<__nv_bfloat16> d_b(h_b);
 
-        const kernels::TreeSpec h_ts = make_branching_tree(parents[static_cast<std::size_t>(round)]);
+        const int m = mode >= 0 && round % 2 == 0 ? 5 : max_m;
+        const kernels::TreeSpec h_ts = make_branching_tree(parents[static_cast<std::size_t>(round)], m);
         cur_bank ^= 1;
         CUDA_CHECK(cudaMemcpyAsync(d_ts.get(), &h_ts, sizeof(h_ts), cudaMemcpyHostToDevice,
                                    ctx.stream.get()));
@@ -170,11 +186,17 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
         CUDA_CHECK(cudaMemcpyAsync(d_prev_tc.get(), &prev_tc, sizeof(prev_tc),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
 
+        kernels::gdn::TreeLaunch launch{};
+        if (mode >= 0 && (mode & 1)) {
+            kernels::gdn::prepare_tree_plan(d_ts.get(), m, plan.get(), ctx.stream.get());
+            launch.plan = plan.get();
+        }
+        if (mode >= 0 && (mode & 2)) launch.reg_slots = 2;
         (void)kernels::gdn::conv1d_recurrent_deferred_norm_gated_q8(
             shape, d_qkv.get(), qkv_dim, d_conv_w.get(), d_a.get(), d_b.get(), d_a_log.get(),
             d_dt_bias.get(), false, d_rec_def.get(), d_z.get(), val_dim, d_norm_w.get(),
-            d_out_def.get(), nullptr, nullptr, d_counters.get(), max_m, d_ts.get(), banks,
-            ctx.stream.get(), v_heads);
+            d_out_def.get(), nullptr, nullptr, d_counters.get(), m, d_ts.get(), banks,
+            ctx.stream.get(), v_heads, launch);
 
         const auto& path = accepted_paths[static_cast<std::size_t>(round)];
         const int plen = static_cast<int>(path.size());
@@ -214,6 +236,8 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
         ctx.sync();
 
         const auto got_all = d_out_def.download();
+        record(got_all);
+        if (trace) record(d_rec_def.download());
         const auto ref_all = d_out_ref.download();
         float round_err = 0.0f;
         for (int i = 0; i < plen; ++i) {
@@ -259,6 +283,10 @@ bool test_solo_tree_two_bank_deferred(const GpuContext& ctx, Rng& rng) {
     }
     ctx.sync();
 
+    if (trace) {
+        record(d_conv_bank0.download());
+        record(d_rec_def.download());
+    }
     const float conv_err = max_abs_diff_f32(d_conv_bank0.download(), d_conv_ref.download());
     const float rec_err = max_abs_diff_f32(d_rec_def.download(), d_rec_ref.download());
     if (conv_err > 1e-4f || rec_err > 5e-3f) {
@@ -723,6 +751,17 @@ int main() {
     Rng rng(0x5E991A22ULL);
     bool ok = true;
     ok &= test_solo_tree_two_bank_deferred(ctx, rng);
+    std::vector<unsigned char> baseline;
+    for (int mode = 0; mode < 4; ++mode) {
+        Rng local(0x5E991A22ULL);
+        std::vector<unsigned char> result;
+        ok &= test_solo_tree_two_bank_deferred(ctx, local, mode, &result);
+        if (!mode) baseline = result;
+        const bool same = !result.empty() && result == baseline;
+        std::printf("%s solo_tree_mixed_width mode=%d bytes=%zu\n",
+                    same ? "PASS" : "FAIL", mode, result.size());
+        ok &= same;
+    }
     ok &= test_batch_slots_two_bank_and_departure(ctx, rng);
     ok &= test_back_to_back_pinned_flush_h2d_race(ctx, rng);
     return ok ? 0 : 1;

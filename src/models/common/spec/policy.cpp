@@ -378,11 +378,15 @@ double DraftCostModel::cost_ms(int rows) const noexcept {
 }
 
 int DraftCostModel::choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
-                                       bool deterministic) const noexcept {
+                                          bool deterministic, double measured_ratio) const noexcept {
     if (exp_tokens_5 <= 0.0f || exp_tokens_8 <= 0.0f) return k_full_tree_rows;
     const double e5 = static_cast<double>(exp_tokens_5);
     const double e8 = std::max(e5, static_cast<double>(exp_tokens_8));
     if (deterministic) {
+        // A calibrated end-to-end ratio includes the overhead of both widths.
+        // Compare expected tokens per unit time directly, without an extra prior margin.
+        if (measured_ratio >= 1.0 && measured_ratio <= 2.0)
+            return e5 * measured_ratio > e8 ? k_evict_tree_rows : k_full_tree_rows;
         const double c5 = scaled_prior_shape(k_evict_tree_rows);
         const double c8 = scaled_prior_shape(k_full_tree_rows);
         return (e5 * c8 > e8 * c5 * k_evict_hysteresis) ? k_evict_tree_rows : k_full_tree_rows;

@@ -8737,6 +8737,106 @@ void test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request() {
     pool.verify_invariants();
 }
 
+void test_idle_detour_park_guard() {
+    const auto run = [](const char* mode, bool fail_park) {
+        test::ScopedEnv keep("SEPPIA_LAB_SHORT", "keep");
+        test::ScopedEnv idle("SEPPIA_LAB_IDLE", mode);
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::any_page;
+        spec.page_tokens = spec.min_prefix_align_tokens = 16;
+        spec.max_slots = spec.recommended_max_slots = 1;
+        spec.max_kv_pages = 512;
+        spec.mapped_kv_pages = 64;
+        FakeBatchRuntime runtime(spec, 8192);
+        runtime.init_batch_pool({1, 512, 64, 0, 0});
+        runtime.on_grow_kv = [&](int) {
+            runtime.elastic_state_override = models::ElasticCacheState{8, 64, 0};
+            runtime.elastic_state_override.partial = true;
+        };
+        SlabAndDiskStore store(1 << 20, nullptr);
+        engine::LoopHostOps ops{};
+        std::atomic<int> parked{0};
+        ops.park_pages = [&](const tier::Entry& e, std::span<const int32_t> pages,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& id) {
+            if (fail_park) return false;
+            std::vector<std::byte> blob(pages.size() * 64);
+            auto saved = store.park_bytes(e, blob, prot);
+            if (!saved) return false;
+            id = *saved;
+            if (e.tokens.size() >= 3200) ++parked;
+            return true;
+        };
+        const auto epoch = std::chrono::steady_clock::now();
+        std::atomic<int> ms{0};
+        engine::ClockFn clock = [&] { return epoch + std::chrono::milliseconds(ms.load()); };
+        engine::Loop loop(runtime, nullptr, &store,
+                          {.prefill_chunk_tokens = 256, .min_park_tokens = 256,
+                           .idle_vmm_reclaim_ms = 20}, std::move(ops), clock);
+        const auto sink = [](std::span<const int32_t>) { return true; };
+        const std::vector<int32_t> large(3400, 42), small(57, 51);
+        (void)loop.generate(Prompt{.ids = large}, 3, Sampling{}, {}, sink);
+        (void)loop.generate(Prompt{.ids = small}, 3, Sampling{}, {}, sink);
+        loop.clear_caches(tier::TierMask::none);
+        SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages > 64);
+        ms.store(100);
+        // Each no-op is a worker barrier. Give the idle pass a full iteration.
+        for (int i = 0; i < 4; ++i) loop.clear_caches(tier::TierMask::none);
+        if (mode && !fail_park) {
+            SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, 64);
+            SEPPIA_TEST_CHECK(parked.load() > 0);
+        } else {
+            SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages > 64);
+        }
+        loop.kv_pool().verify_invariants();
+        loop.stop();
+    };
+    run(nullptr, false);
+    run("trim", true);
+    run("trim", false);
+}
+
+void test_bounded_text_mapping() {
+    const auto check = [](const char* mode, int limit, int idle_ms, bool keep) {
+        test::ScopedEnv opt("SEPPIA_LAB_SHORT", mode);
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::any_page;
+        spec.page_tokens = spec.min_prefix_align_tokens = 16;
+        spec.max_slots = spec.recommended_max_slots = 1;
+        spec.max_kv_pages = 512;
+        spec.mapped_kv_pages = 64;
+        FakeBatchRuntime runtime(spec, 8192);
+        runtime.init_batch_pool({1, 512, 64, 0, 0});
+        runtime.on_grow_kv = [&](int) {
+            runtime.elastic_state_override.live_slots = 8;
+            runtime.elastic_state_override.max_slots = 64;
+            runtime.elastic_state_override.partial = true;
+        };
+        engine::Loop loop(runtime, nullptr, nullptr,
+                          {.prefill_chunk_tokens = 256, .idle_vmm_reclaim_ms = idle_ms});
+        const auto generate = [&](int n, int token, int count) {
+            std::vector<int32_t> ids(n, token);
+            const auto stats = loop.generate(Prompt{.ids = ids}, count, Sampling{}, {},
+                                              [](std::span<const int32_t>) { return true; });
+            SEPPIA_TEST_CHECK(stats.finish == FinishReason::length);
+        };
+        generate(3400, 42, 3);
+        SEPPIA_TEST_CHECK(runtime.grow_kv_pages_calls.load() > 0);
+        const int before = runtime.shrink_kv_pages_calls.load();
+        generate(57, 51, limit);
+        SEPPIA_TEST_CHECK((runtime.shrink_kv_pages_calls.load() == before) == keep);
+        if (keep) {
+            generate(48, 52, 257);
+            SEPPIA_TEST_CHECK(runtime.shrink_kv_pages_calls.load() > before);
+        }
+        loop.kv_pool().verify_invariants();
+        loop.stop();
+    };
+    check(nullptr, 40, 60000, false);
+    check("keep", 40, 60000, true);
+    check("keep", 257, 60000, false);
+    check("keep", 40, 0, false);
+}
+
 void test_loan_before_enqueue_race() {
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
@@ -10755,6 +10855,8 @@ int main() {
         test_loop_cache_prompt_false_invariants_and_boundaries();
         test_loop_cache_prompt_mixed_12thread_tsan();
         test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request();
+        test_idle_detour_park_guard();
+        test_bounded_text_mapping();
         test_loan_before_enqueue_race();
         test_tight_vram_checkpoint_slots_bind_pool_never_throws();
         test_issue568_idle_and_vision_reclaim_strict_proof();

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <exception>
 #include <limits>
@@ -783,6 +784,13 @@ void ChatDispatcher::record_completed(const Job& job, std::string_view model_id,
         stats.spec_rounds > 0
             ? static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds)
             : 0.0;
+    if (std::getenv("SEPPIA_LAB_SPEC")) {
+        std::fprintf(stderr, "LABSPEC %lld %lld %lld %lld\n",
+                     static_cast<long long>(stats.generated_tokens),
+                     static_cast<long long>(stats.spec_rounds),
+                     static_cast<long long>(stats.spec_draft_tokens),
+                     static_cast<long long>(stats.spec_accepted_tokens));
+    }
     if (stats.spec_rounds > 0 || stats.spec_draft_tokens > 0) {
         metrics_.record_spec(model_id, stats.spec_draft_tokens, stats.spec_accepted_tokens,
                              spec_rate);

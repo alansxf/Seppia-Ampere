@@ -13,6 +13,9 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/topk_lm_head.h"
 #include "kernels/moe/moe.h"
+#include "remote_decode.h"
+#include "kernels/gdn/tree_plan.h"
+#include <cstdlib>
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
 #include "models/common/vram_reclaim.h"
@@ -1946,6 +1949,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     auto tmp = c.scope();
 
     const bool use_deferred = (deferred != nullptr && deferred->use_banks);
+    auto* const detail = !is_prefill && !c.is_measuring() && weights_->lab_time &&
+                         weights_->lab_time->detail ? weights_->lab_time.get() : nullptr;
+    if (detail) detail->layer(lw.idx, LabTime::input, c.stream);
     const bool merged_qkvz = (lw.gdn.qkv_z.data != nullptr);
     const bool merged_qkvz_ba = merged_qkvz && lw.gdn.qkv_z_has_ba;
     const bool merged_ba = (lw.gdn.ba.data != nullptr);
@@ -1967,7 +1973,16 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                             cfg_.profile.precision.paths);
     const bool ba_is_mx = kernels::dense::supports_mx_mma(lw.gdn.ba, tokens, cfg_.facts,
                                                           cfg_.profile.precision.paths);
+    // The tiny Q8_0 branch can run before the long Q5_K projection, or stay
+    // on the main stream. Restrict both experiments to the measured SM86 shape.
+    const char* lab_proj =
+        !is_prefill && cfg_.facts.cc() == 86 && (tokens == 5 || tokens == 8) &&
+        merged_qkvz && merged_ba && !merged_qkvz_ba && lw.gdn.qkv_z.rows == 12288 &&
+        lw.gdn.qkv_z.cols == 2048 && lw.gdn.qkv_z.format == weights::DenseFormat::q5_k &&
+        lw.gdn.ba.format == weights::DenseFormat::q8_0
+            ? std::getenv("SEPPIA_LAB_PROJ") : nullptr;
     const bool can_par_ba =
+        !(lab_proj && !std::strcmp(lab_proj, "serial")) &&
         !is_prefill && state_->aux_stream && merged_qkvz && merged_ba && !merged_qkvz_ba &&
         (kernels::dense::is_native_format(lw.gdn.qkv_z.format) || q8_x) &&
         (kernels::dense::is_native_format(lw.gdn.ba.format) || q8_x) &&
@@ -1978,8 +1993,19 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
          dense_no_splitk_non_fp8(lw.gdn.qkv_z, tokens,
                                  cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
     constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
-    const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
+    const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes ||
+                                (lab_proj && !std::strcmp(lab_proj, "early"));
     const bool par_ba = can_par_ba && !c.is_measuring();
+    if (!is_prefill && !c.is_measuring() && tokens > 0 && tokens <= 16) {
+        static thread_local unsigned reported = 0;
+        if (!(reported & (1u << tokens)) && std::getenv("SEPPIA_LAB_SWITCH")) {
+            reported |= 1u << tokens;
+            std::fprintf(stderr, "LABPROJ n=%d qkvz=%d %dx%d fmt=%d all=%d ba=%d fmt=%d par=%d q8=%d\n",
+                         tokens, int(merged_qkvz), int(lw.gdn.qkv_z.rows), int(lw.gdn.qkv_z.cols),
+                         int(lw.gdn.qkv_z.format), int(merged_qkvz_ba), int(merged_ba),
+                         int(lw.gdn.ba.format), int(par_ba), int(bool(q8_x)));
+        }
+    }
     const cudaStream_t gdn_main_stream = c.stream;
     const __nv_bfloat16* qkv_in = nullptr;
     const __nv_bfloat16* z_in = nullptr;
@@ -2089,6 +2115,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
             const auto q8 = q8_scratch_if(kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens));
             const auto banks =
                 make_gdn_deferred_banks(*state_, gdn_idx, shape, batch_slots != nullptr);
+            if (detail) detail->layer(lw.idx, LabTime::recur, c.stream);
             out_q8 =
                 batch_slots != nullptr
                     ? kernels::gdn::conv1d_recurrent_deferred_norm_gated_slots(
@@ -2102,12 +2129,15 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           shape, qkv_in, qkv_stride, lw.gdn.conv_w, a_ptr, b_ptr, lw.gdn.a_log,
                           lw.gdn.dt_bias, lw.gdn.a_is_neg_exp, rec_s, z_in, z_stride, lw.gdn.norm_w,
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
-                          deferred->tree_spec, banks, c.stream, ba_stride);
+                          deferred->tree_spec, banks, c.stream, ba_stride, deferred->tree_launch);
         }
+        if (detail) detail->layer(lw.idx, LabTime::output, c.stream);
         emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr, is_prefill);
+        if (detail) detail->layer(lw.idx, LabTime::post, c.stream);
         return out;
     }
 
+    if (detail) detail->layer(lw.idx, LabTime::recur, c.stream);
     bool out_q8 = false, norm_done = false, fused_conv_done = false, waited_ba = false;
     const bool can_fused_prefill =
         is_prefill && shape.head_dim == 128 && shape.conv_k == 4 && lw.gdn.conv_w != nullptr;
@@ -2286,8 +2316,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
+    if (detail) detail->layer(lw.idx, LabTime::output, c.stream);
     emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr,
                   is_prefill);
+    if (detail) detail->layer(lw.idx, LabTime::post, c.stream);
     return out;
 }
 
@@ -2660,7 +2692,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         slot_idx =
             (cache.is_backed() || use_spill_moe) ? c.alloc<int32_t>(tokens, shape.top_k) : top_idx;
         top_wts = c.alloc<float>(tokens, shape.top_k);
-        if (!fused_s8tc && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
+        if ((!fused_s8tc || lw.remote) && !use_sh9 && (!fused_nvfp4 || fused_nvfp4_combine)) {
             if (fused_nvfp4_combine) {
                 up_act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
             }
@@ -2790,7 +2822,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
-        const bool split_moe_fill =
+        const bool remote = lw.remote && !is_prefill && tokens <= RemoteDecode::rows &&
+            !use_spill_moe && !has_expert_lora && !use_sh9 && !chunk_s8tc_cache && !fused_nvfp4;
+        const bool split_moe_fill = !remote &&
             !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
             nn::can_split_moe_fill(
                 tokens, cache, lw.moe.experts, fused_s8tc,
@@ -2803,12 +2837,18 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             run_shared(aux_ctx);
             if (!split_moe_fill) state_->join_event.record(state_->aux_stream.get());
         };
+        const bool sent_x = remote && lw.remote->overlap && fork_shared;
         if (fork_shared) {
             state_->fork_event.record(main_stream);
+            if (sent_x) {
+                state_->fork_event.wait(state_->aux_stream.get());
+                lw.remote->start_x(state_->aux_stream.get(), x.data, tokens);
+            }
             if (early_aux_fork) launch_forked_shared();
         }
         const kernels::dense::Workspace rws{state_->router_scratch, state_->router_scratch_bytes,
                                             state_->router_counters, state_->router_counter_bytes};
+        if (sent_x) lw.remote->route_targets(tokens, sent_x, top_idx.data, top_wts.data);
         run_router_chunked(x.data, tokens, lw.moe.router_w, top_idx.data, top_wts.data, shape, rws,
                            piggyback_gate, lw.moe.shared_gate_inp.data, shared_gate.data,
                            cfg_.facts, cfg_.profile.precision.paths, c.stream);
@@ -2877,6 +2917,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
         }
+        auto* const trace = !is_prefill && !c.is_measuring() ? weights_->lab_time.get() : nullptr;
+        if (trace) trace->layer(lw.idx, LabTime::route_done, c.stream);
         const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
         if (use_spill_moe && !spill_wave_decode) {
@@ -2884,7 +2926,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                                    slot_idx.data,
                                                    reinterpret_cast<const uint16_t*>(x.data),
                                                    c.stream, use_pdl);
-        } else if (cache.active()) {
+        } else if (!remote && cache.active()) {
             kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
                                        c.stream, use_pdl);
             if (split_moe_fill) {
@@ -2904,7 +2946,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
-        if (spill_wave_decode) {
+        if (trace) trace->layer(lw.idx, LabTime::compute, c.stream);
+        const __nv_bfloat16* remote_bf16 = nullptr;
+        if (remote) {
+            remote_bf16 = lw.remote->run(c.stream, x_u16, top_idx.data, top_wts.data,
+                                         moe_acc.data, tokens, shape, sent_x);
+        } else if (spill_wave_decode) {
             for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
                 const int wave = spill_decode_wave_rows(tokens, row0);
                 const std::size_t x_off =
@@ -2967,6 +3014,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                                         0, c.stream, use_pdl);
             }
         }
+        if (trace) trace->layer(lw.idx, LabTime::combine, c.stream);
         if (!use_sh9 && !split_moe_fill) {
             if (fork_shared) {
                 if (!early_aux_fork) launch_forked_shared();
@@ -2995,7 +3043,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       tokens, hidden, hc_count, model_.rms_norm_eps, c.stream, q8.qs, q8.ds,
                       cvec_dir)
                 : kernels_q4::hc_post_combine(
-                      hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
+                      hc_state.data, remote_bf16 ? nullptr : moe_acc.data, remote_bf16,
+                      shared_out.data, shared_gate.data,
                       inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
                       model_.rms_norm_eps, c.stream, q8.qs, q8.ds, cvec_dir);
         if (hc_cache != nullptr) hc_cache->valid = false;
@@ -3076,6 +3125,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
     const int full_iv = eff_full_interval(model_);
+    auto* const trace = !is_prefill && !c.is_measuring() ? weights_->lab_time.get() : nullptr;
+    if (trace) trace->layer(layer_idx, LabTime::enter, c.stream);
 
     if (lw.has_ple) {
         run_ple_layer(c, lw, hc_state, tokens, deferred, ple_tokens_dev, slot_id, prefill_slices,
@@ -3156,6 +3207,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                                : c.alloc<float>(tokens, hc_count);
         float* const inj_ptr =
             (hc_cache != nullptr) ? hc_cache->inj[hc_cache->inj_slot] : inj_local.data;
+        if (trace) trace->layer(layer_idx, LabTime::mlp, c.stream);
         const bool want_mlp_q8 =
             !is_prefill &&
             (any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
@@ -3304,12 +3356,30 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
+    kernels::gdn::TreeLaunch launch{};
+    if (use_tree_spec && cfg_.facts.cc() == 86 && (rows == 5 || rows == 8)) {
+        const char* mode = std::getenv("SEPPIA_LAB_GDN");
+        launch.report = mode != nullptr;
+        if (mode && (!std::strcmp(mode, "reg") || !std::strcmp(mode, "both")))
+            launch.reg_slots = 2;
+        if (mode && (!std::strcmp(mode, "plan") || !std::strcmp(mode, "both"))) {
+            // Scratch lives for this entire step. The plan is rebuilt on every replay,
+            // after the live tree is patched and before the first GDN consumer.
+            using Plan = kernels::gdn::GdnTreePlan;
+            auto* dst = static_cast<Plan*>(c.alloc_ws(sizeof(Plan)).data);
+            if (!c.is_measuring() && state_->dev_tree_spec) {
+                kernels::gdn::prepare_tree_plan(state_->dev_tree_spec, rows, dst, c.stream);
+                launch.plan = dst;
+            }
+        }
+    }
     const DeferredStash def{
         .use_banks = true,
         .solo_stash = solo_stash,
         .ple_conv_in = state_->ple_conv_in_stash,
         .qsa_k_idx = state_->qsa_k_idx_stash.data(),
         .tree_spec = use_tree_spec ? state_->dev_tree_spec : nullptr,
+        .tree_launch = launch,
     };
     const DeferredStash* const def_ptr = is_deferred ? &def : nullptr;
 
@@ -3389,6 +3459,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
+    if (!c.is_measuring() && weights_->lab_time) weights_->lab_time->mark(LabTime::head, c.stream);
     static_assert(k_max_decode_m <= kernels::attn::k_gqa_max_m);
     if (!is_batch && !solo_stash && !c.is_measuring()) {
         seal_step_all_layers(rows, bt0, c.stream);
@@ -3611,6 +3682,7 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         forward_step(c, key, batch_req);
+        if (weights_->lab_time) weights_->lab_time->mark(LabTime::end, s);
     };
 
     const bool is_spec_metric =

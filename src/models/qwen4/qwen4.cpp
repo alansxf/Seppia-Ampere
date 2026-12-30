@@ -44,6 +44,11 @@ void report_cache(const Weights& w, Stream stream) noexcept {
     for (const LayerWeights& lw : w.layers) {
         if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
+    if (std::ranges::any_of(w.layers, [](const auto& lw) { return bool(lw.remote); })) {
+        std::fprintf(stderr, "LAB slots");
+        for (int count : w.moe_cache.layer_live_slots) std::fprintf(stderr, " %d", count);
+        std::fprintf(stderr, "\n");
+    }
     model::report_moe_cache_stats("qwen4", stat_ptrs, stream);
 }
 

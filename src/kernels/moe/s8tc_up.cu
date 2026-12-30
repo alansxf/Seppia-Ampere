@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -343,6 +345,19 @@ __device__ __forceinline__ void build_s8tc_wl_warp0_fused(
         if (uc > 32) scatter_u(lane + 32, start_hi, cnt_hi);
         if (lane == 0) wl_global->n_active = uc;
     }
+}
+
+// Optional small-tree path: build exactly the same sorted slots once per layer
+// instead of rebuilding masks in every gate/up CTA. Only used for cached Q8 input.
+__global__ void __launch_bounds__(32)
+s8tc_build_worklist_once_kernel(const int32_t* idx, int nslots, int top_k, S8tcWorklist* wl) {
+    __shared__ int experts[k_s8tc_m1_max_slots];
+    __shared__ uint64_t masks[k_s8tc_m1_max_slots];
+    __shared__ int starts[k_s8tc_m1_max_slots];
+    __shared__ int count;
+    pdl_wait();
+    build_s8tc_wl_warp0_fused(idx, nslots, top_k, experts, masks, starts, &count, wl);
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(256)
@@ -1148,13 +1163,22 @@ void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const i
     }
     const int nslots = m * shape.top_k;
     const bool wide = (nslots > k_s8tc_m1_max_slots);
-    if (wide) {
+    static const char* const lab_wl = std::getenv("SEPPIA_LAB_WL");
+    const bool once = lab_wl && policy.cc == 86 && (m == 5 || m == 8) &&
+        shape.hidden == 2048 && shape.inter == 512 && shape.top_k == 8 && shape.experts == 256 &&
+        expert.w13_format == ExpertFormat::iq4_xs && expert.w2_format == ExpertFormat::q4_k &&
+        split && (!std::strcmp(lab_wl, "once") || (m == 8 && !std::strcmp(lab_wl, "eight")) ||
+                  (m == 5 && !std::strcmp(lab_wl, "five")));
+    if (once) {
+        CUDA_CHECK(pdl_launch(s8tc_build_worklist_once_kernel, dim3(1), dim3(32), 0, stream,
+                              policy.pdl, idx, nslots, shape.top_k, s.wl));
+    } else if (wide) {
         CUDA_CHECK(pdl_launch(s8tc_build_worklist_wide_kernel, dim3(1), dim3(256), 0, stream,
                               policy.pdl, idx, nslots, shape.top_k, s.wl));
     }
     dispatch_moe_s8tc_fmt(expert.w13_format, [&](auto fmt_tag) {
         constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
-        if (wide) {
+        if (wide || once) {
             launch_up_s8tc_persistent_fmt<k_f, true, false>(
                 s, nullptr, x_qs, x_ds, m, w13, expert.w13_factor, split, nongated,
                 shape.softcap_act, policy.l2_evict_first, policy.pdl, policy.sms, shape, nullptr,

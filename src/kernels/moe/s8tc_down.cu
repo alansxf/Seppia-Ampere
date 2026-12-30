@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -65,7 +68,7 @@ s8tc_prep_down_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __re
     pdl_trigger();
 }
 
-template <ExpertFormat k_fmt, int BT, l2::Evict E>
+template <ExpertFormat k_fmt, int BT, l2::Evict E, bool Fixed512 = false>
 __device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_strip,
                                                 const uint32_t* __restrict__ inter_qs,
                                                 const float2* __restrict__ inter_ds, int start_chunk,
@@ -89,11 +92,18 @@ __device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_st
             xd0 = (off_00 >= 0) ? inter_ds[off_00 + blk] : make_float2(0.0f, 0.0f);
             xd1 = (off_10 >= 0) ? inter_ds[off_10 + blk] : make_float2(0.0f, 0.0f);
         };
+        if constexpr (Fixed512) {
+            // Keep the two 256-column accumulations in their original order.
+            s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(w_strip, 0, lane, gid, load_b, load_ds, acc);
+            s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(w_strip + k_tile_bytes, 1, lane, gid,
+                                                     load_b, load_ds, acc);
+        } else {
 #pragma unroll 1
-        for (int sb = 0; sb < n_sb; ++sb) {
-            s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(
-                w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
-                load_ds, acc);
+            for (int sb = 0; sb < n_sb; ++sb) {
+                s8tc_mma_tile_sb_bt<k_fmt, false, 1, E>(
+                    w_strip + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                    load_ds, acc);
+            }
         }
     } else {
         auto load_b = [&](int bt, int blk, uint32_t& b0, uint32_t& b1) {
@@ -120,7 +130,7 @@ __device__ __forceinline__ void moe_down_run_sb(const uint8_t* __restrict__ w_st
     }
 }
 
-template <ExpertFormat k_fmt, int MaxBT, int Warps, l2::Evict E>
+template <ExpertFormat k_fmt, int MaxBT, int Warps, l2::Evict E, bool Fixed512 = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __global__ void __launch_bounds__(
     Warps * 32, (Warps == 8) ? ((MaxBT == 2) ? 2 : 3) : ((MaxBT == 1) ? 8 : 4))
@@ -137,6 +147,11 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                                 int hidden, int inter, float* __restrict__ part_f32) {
     static_assert(MaxBT == 1 || MaxBT == 2);
     static_assert(Warps == 4 || Warps == 8);
+    if constexpr (Fixed512) {
+        static_assert(MaxBT == 1 && k_fmt == ExpertFormat::q4_k);
+        hidden = 2048;
+        inter = 512;
+    }
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
     constexpr int k_rows_per_cta = Warps * 16;
 
@@ -213,8 +228,9 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                     acc[0][3] = acc1[0][3];
                 }
             } else {
-                moe_down_run_sb<k_fmt, 1, E>(w_strip, inter_qs, inter_ds, start + chunk, m_chunk,
-                                             n_sb, n_blks, lane, gid, gth, acc);
+                moe_down_run_sb<k_fmt, 1, E, Fixed512>(
+                    w_strip, inter_qs, inter_ds, start + chunk, m_chunk, n_sb, n_blks, lane, gid,
+                    gth, acc);
             }
             const int r0 = row_base + gid;
             const int r1 = r0 + 8;
@@ -651,6 +667,33 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
     constexpr int k_rows_per_cta = k_warps * 16;
     const int n_tiles = (shape.hidden + k_rows_per_cta - 1) / k_rows_per_cta;
     const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(max_active));
+    if constexpr (k_fmt == ExpertFormat::q4_k) {
+        // Opt-in lab variants for the two tree widths, selected at graph capture.
+        static const char* const mode = std::getenv("SEPPIA_LAB_DOWN");
+        if (mode && policy.cc == 86 && (m == 5 || m == 8) && shape.hidden == 2048 &&
+            shape.inter == 512 && shape.top_k == 8 && shape.experts == 256) {
+            const bool fixed = !std::strcmp(mode, "fixed") || !std::strcmp(mode, "widefixed");
+            const bool wide = !std::strcmp(mode, "wide") || !std::strcmp(mode, "widefixed");
+            if (wide || fixed) {
+                dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
+                    constexpr auto ev = std::decay_t<decltype(evict_c)>::value;
+                    auto launch = [&](auto warps_c, auto fixed_c) {
+                        constexpr int warps = decltype(warps_c)::value;
+                        constexpr bool special = decltype(fixed_c)::value;
+                        const dim3 blocks(2048 / (16 * warps), max_active);
+                        CUDA_CHECK(pdl_launch(
+                            moe_down_s8tc_persistent_kernel<k_fmt, 1, warps, ev, special>,
+                            blocks, dim3(warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
+                            s.inter_ds, wts, w, wfactor, shape.hidden, shape.inter, s.part_f32));
+                    };
+                    if (!wide) launch(std::integral_constant<int, 4>{}, std::true_type{});
+                    else if (fixed) launch(std::integral_constant<int, 8>{}, std::true_type{});
+                    else launch(std::integral_constant<int, 8>{}, std::false_type{});
+                });
+                return;
+            }
+        }
+    }
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
         if (m > 8) {
@@ -784,6 +827,22 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                    : supports_fused_s8tc_decode(expert, m, shape),
                  "moe::up_down_s8tc_slots: unsupported format, layout, or shape");
     const bool has_x_q8 = (x_q8_qs != nullptr && x_q8_ds != nullptr);
+    static const char* const lab = std::getenv("SEPPIA_LAB_DOWN");
+    if (lab && policy.cc == 86 && (m == 5 || m == 8) && shape.hidden == 2048 &&
+        shape.inter == 512 && shape.top_k == 8 && shape.experts == 256 &&
+        expert.w2_format == ExpertFormat::q4_k) {
+        int device = -1;
+        CUDA_CHECK(cudaGetDevice(&device));
+        static thread_local unsigned seen = 0;
+        const unsigned bit = 1u << ((device & 1) * 8 + (m == 8 ? 4 : 0) +
+                                    (shared ? 2 : 0) + (has_x_q8 ? 1 : 0));
+        if (!(seen & bit)) {
+            seen |= bit;
+            std::fprintf(stderr, "LABDOWN gpu=%d m=%d mode=%s shared=%d xq8=%d iq4xs=%d evict=%d\n",
+                         device, m, lab, int(shared != nullptr), int(has_x_q8),
+                         int(expert.w13_format == ExpertFormat::iq4_xs), int(policy.l2_evict_first));
+        }
+    }
     SEPPIA_CHECK((has_x_q8 || x_bf16 != nullptr) && idx != nullptr && wts != nullptr,
                  "moe::up_down_s8tc_slots: null argument");
     SEPPIA_CHECK(shared == nullptr || shared->out_bf16 != nullptr,

@@ -167,6 +167,14 @@ bool recurrent_step_deferred_norm_gated_q8(
     float* q8_ds, int32_t* head_counters, int tokens, const TreeSpec* tree_spec,
     cudaStream_t stream, int ba_stride = 0);
 
+struct GdnTreePlan;
+struct TreeLaunch {
+    const GdnTreePlan* plan = nullptr;
+    int reg_slots = 0;
+    bool report = false;
+};
+void prepare_tree_plan(const TreeSpec* tree, int tokens, GdnTreePlan* dst, cudaStream_t stream);
+
 struct DeferredConvBufs {
     float* conv_state[2] = {nullptr, nullptr};
     __nv_bfloat16* qkv_conv[2] = {nullptr, nullptr};
@@ -197,7 +205,8 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
     bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
-    const TreeSpec* tree_spec, const DeferredConvBufs& banks, cudaStream_t stream, int ba_stride = 0);
+    const TreeSpec* tree_spec, const DeferredConvBufs& banks, cudaStream_t stream, int ba_stride = 0,
+    TreeLaunch launch = {});
 
 struct CommitLayerArgs {
     const __nv_bfloat16* qkv_conv = nullptr;

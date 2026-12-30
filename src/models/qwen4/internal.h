@@ -329,7 +329,9 @@ struct MoeWeights {
     weights::Dense shared_gate_inp{};
 };
 
+struct RemoteDecode;
 struct LayerWeights {
+    std::shared_ptr<RemoteDecode> remote;
     int idx = 0;
     bool full_attn = false;
     bool has_ple = false;
@@ -341,7 +343,9 @@ struct LayerWeights {
     MoeWeights moe{};
 };
 
+struct LabTime;
 struct Weights {
+    std::shared_ptr<LabTime> lab_time;
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
@@ -880,6 +884,7 @@ class Qwen4Runtime final : public ModelRuntime {
         __nv_bfloat16* ple_conv_in = nullptr;
         __nv_bfloat16* const* qsa_k_idx = nullptr;
         const kernels::TreeSpec* tree_spec = nullptr;
+        kernels::gdn::TreeLaunch tree_launch{};
     };
 
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,

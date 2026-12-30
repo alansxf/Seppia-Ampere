@@ -14,6 +14,8 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <limits>
 #include <stdexcept>
@@ -382,6 +384,10 @@ void Loop::flush_invalidated_kv_pages() {
 int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64_t protected_id,
                                bool force_evict_unparked, bool release_to_driver) {
     const int floor_pages = std::max(desired_pages, init_mapped_pages_);
+    const bool trace = std::getenv("SEPPIA_LAB_SWITCH") != nullptr;
+    const auto mark = [&] { return trace ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{}; };
+    const auto start = mark();
     if (park_before_evict && !force_evict_unparked) {
         const auto unparked = kv_pool_.recent_unparked_branches(
             cfg_.min_park_tokens, k_max_sync_park_branches + 1, floor_pages);
@@ -394,11 +400,19 @@ int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64
     } else if (park_before_evict && store_ != nullptr) {
         (void)park_cached_branches_above(floor_pages, protected_id);
     }
+    const auto parked = mark();
     (void)kv_pool_.evict_cached_above(floor_pages);
     const int pool_after = kv_pool_.shrink_mapped(floor_pages);
     flush_invalidated_kv_pages();
     fence_park_reads();
+    const auto evicted = mark();
     const int rt_after = runtime_.shrink_kv_pages(pool_after, release_to_driver);
+    if (trace) {
+        const auto ms = [](auto dt) { return std::chrono::duration<double, std::milli>(dt).count(); };
+        std::fprintf(stderr, "LABSHRINK pages=%d release=%d park=%.2f evict=%.2f resize=%.2f ms\n",
+                     rt_after, int(release_to_driver), ms(parked-start), ms(evicted-parked),
+                     ms(mark()-evicted));
+    }
     SEPPIA_CHECK(rt_after >= pool_after,
                  "engine::Loop: runtime shrank below KvPool live page floor");
     if (rt_after > pool_after) kv_pool_.grow_mapped(rt_after);
@@ -550,8 +564,14 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         has_idle_since_ = false;
         return;
     }
+    // A short detour below the tier's minimum cannot be parked. Permit only
+    // that disposable slot to expire, after protecting the longer branches.
+    const bool expire_detour = idle_slot0_.active && idle_slot0_.short_detour &&
+                               idle_slot0_.image_digests.empty() &&
+                               static_cast<int>(idle_slot0_.tokens.size()) <
+                                   std::min(256, cfg_.min_park_tokens);
     uint64_t idle_store_id = 0;
-    if (idle_slot0_.active) {
+    if (idle_slot0_.active && !expire_detour) {
         const int parked_tokens = park_idle_slot0_to_tier(0, false, &idle_store_id, true);
         const int idle_tokens = static_cast<int>(idle_slot0_.tokens.size());
         if (parked_tokens <= 0 || (idle_tokens - parked_tokens) > cfg_.min_park_tokens ||
@@ -572,7 +592,7 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         return;
     }
     if (idle_slot0_.active) {
-        if (idle_store_id == 0 || store_->meta(idle_store_id) == nullptr) {
+        if (!expire_detour && (idle_store_id == 0 || store_->meta(idle_store_id) == nullptr)) {
             idle_reclaim_blocked_ = true;
             has_idle_since_ = false;
             perf::state().note_engine(
@@ -580,6 +600,8 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
                 "warm session evicted from tier before reclaim; preserving L1 VRAM");
             return;
         }
+        if (expire_detour && std::getenv("SEPPIA_LAB_SWITCH"))
+            std::fprintf(stderr, "LABEXPIRE tokens=%zu\n", idle_slot0_.tokens.size());
         release_idle_slot0();
     }
     (void)sync_shrink_kv_pages(init_mapped_pages_, true, idle_store_id, false, true);
@@ -1255,6 +1277,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int mapped_on_entry = kv_pool_.stats().mapped_pages;
     bool tried_restore = false;
+    bool short_detour = false;
     if (active_.empty() && mapped_on_entry > init_mapped_pages_ &&
         runtime_.elastic_cache_state().is_degraded()) {
         int max_match_page = 0;
@@ -1275,7 +1298,34 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         const int desired =
             std::max({init_mapped_pages_, max_match_page, matched_pages + req_need_pages,
                       ratio_fit_pages});
-        if (desired < mapped_on_entry) {
+        // A bounded, unrelated text request can use genuinely free mapped
+        // pages. Keep the previous prefix hot until normal idle reclaim or a
+        // larger request. Never change the actual admission or eviction rules.
+        if (std::getenv("SEPPIA_LAB_SWITCH")) {
+            const auto snapshot = kv_pool_.stats();
+            std::fprintf(stderr, "LABGATE mapped=%d desired=%d free=%d need=%d max=%d reuse=%d n=%zu gen=%d idle=%d\n",
+                         mapped_on_entry, desired, snapshot.free_pages, req_need_pages, snapshot.max_slots,
+                         l1_reused, full_tokens.size(), headroom.remaining_gen_tokens, cfg_.idle_vmm_reclaim_ms);
+        }
+        const auto keep_mapping = [&] {
+            if (desired != init_mapped_pages_ || source || l1_reused != 0 ||
+                req->is_resumed || !req->images.empty() || !req->image_digests.empty() ||
+                full_tokens.size() > 512 || headroom.remaining_gen_tokens > 256 ||
+                cfg_.idle_vmm_reclaim_ms <= 0 || kv_pool_.config().max_slots != 1)
+                return false;
+            const char* mode = std::getenv("SEPPIA_LAB_SHORT");
+            if (!mode || std::strcmp(mode, "keep") != 0) return false;
+            const auto stats = kv_pool_.stats();
+            return stats.active_slots == 0 && stats.free_pages >= req_need_pages + 1;
+        };
+        if (desired < mapped_on_entry && keep_mapping()) {
+            tried_restore = true;  // Also skip the post-admit expert replan.
+            const char* idle = std::getenv("SEPPIA_LAB_IDLE");
+            short_detour = idle && std::strcmp(idle, "trim") == 0 && !req->is_warm_only;
+            if (std::getenv("SEPPIA_LAB_SWITCH"))
+                std::fprintf(stderr, "LABKEEP mapped=%d need=%d free=%d\n",
+                             mapped_on_entry, req_need_pages, kv_pool_.stats().free_pages);
+        } else if (desired < mapped_on_entry) {
             (void)sync_shrink_kv_pages(desired, store_ != nullptr, source ? source->id : 0, true,
                                        desired <= init_mapped_pages_);
             tried_restore = true;
@@ -1405,8 +1455,18 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             const int lo_pref = fits(ks.reserved_max_pages, admit_headroom_tokens)
                                     ? min_pages_for(admit_headroom_tokens)
                                     : ks.reserved_max_pages;
-            const int grow_pref =
+            int grow_pref =
                 std::max(lo_pref, preferred_pages(ks, kv_pool_.config().grow_step_pages));
+            // Request extra headroom only as a preference. Existing retry and
+            // minimum-capacity checks remain authoritative under pressure.
+            if (ks.max_slots == 1 && cfg_.idle_vmm_reclaim_ms > 0 && full_tokens.size() >= 8192 &&
+                req->images.empty() && active_.empty() && !source && l1_reused == 0) {
+                const char* mode = std::getenv("SEPPIA_LAB_SHORT");
+                if (mode && std::strcmp(mode, "keep") == 0) {
+                    const int extra = std::min(64, ks.reserved_max_pages - lo_pref);
+                    grow_pref = std::max(grow_pref, lo_pref + extra);
+                }
+            }
             std::exception_ptr grow_err;
             runtime_.sync_pending_draft_prompt();
             discard_pending_batch_draft();
@@ -1587,6 +1647,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     auto ar = std::make_unique<ActiveReq>();
     ar->req = req;
+    ar->short_detour = short_detour;
     ar->slot_id = slot_id;
     ar->all_tokens = std::move(full_tokens);
     ar->target_prefill_tokens = static_cast<int>(ar->all_tokens.size());
@@ -2109,6 +2170,12 @@ void Loop::step_prefill(ActiveReq& ar) {
         publish_live_prefill(now_ns, pre.processed_tokens, dt_s);
     }
 
+    if (pre.processed_tokens <= 128 && std::getenv("SEPPIA_LAB_SWITCH")) {
+        std::fprintf(stderr, "LABSWITCH n=%d before=%.2f forward=%.2f ms\n",
+                     int(pre.processed_tokens),
+                     std::chrono::duration<double, std::milli>(t0 - ar.req->submitted_at).count(),
+                     dt_s * 1000);
+    }
     finish_prefill_slot(ar, split, pre, true);
 }
 
@@ -2373,6 +2440,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
                                  ar->req->max_new_tokens > 0 && kv_tokens > 0;
     if (keep_idle_slot0) {
         idle_slot0_.active = true;
+        idle_slot0_.short_detour = ar->short_detour;
         idle_slot0_.tenant_ns =
             tier::effective_tenant_ns(cfg_.cache_isolation, ar->req->tenant_ns);
         idle_slot0_.prompt_tokens = static_cast<int>(ar->req->prompt_ids.size());

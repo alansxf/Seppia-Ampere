@@ -1,4 +1,5 @@
 #include "models/qwen4/internal.h"
+#include "lab_time.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -17,6 +18,8 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -540,6 +543,30 @@ SpecStats Qwen4Runtime::run_spec_decode(
     float ema_exp_8 = 0.0f;
     float ema_depth7 = 0.0f;
     int high_accept_streak = 0;
+    // Lab override only where both tree variants are already eligible.
+    const char* lab_rows = std::getenv("SEPPIA_LAB_TREE_ROWS");
+    const bool prefer_small = lab_rows && std::strcmp(lab_rows, "5") == 0;
+    const bool prefer_full = lab_rows && std::strcmp(lab_rows, "8") == 0;
+    auto* const timer = weights_->lab_time.get();
+    LabTime::Stats time5{}, time8{};
+    double lab_ratio = 0.0;
+    const bool lab_stats = std::getenv("SEPPIA_LAB_SPEC") != nullptr;
+    if (const char* raw = std::getenv("SEPPIA_LAB_COST_PERMILLE")) {
+        char* end = nullptr;
+        const long value = std::strtol(raw, &end, 10);
+        SEPPIA_CHECK(!*end && value >= 1000 && value <= 2000, "bad lab cost ratio");
+        if (std::any_of(weights_->layers.begin(), weights_->layers.end(),
+                        [](const auto& layer) { return bool(layer.remote); }))
+            lab_ratio = static_cast<double>(value) / 1000.0;
+    }
+    const bool feedback = lab_ratio > 0.0 && std::getenv("SEPPIA_LAB_TREE_FEEDBACK");
+    double progress = 3.0;
+    int progress_samples = 0;
+    struct TreeTimes {
+        int count = 0;
+        double verify = 0.0;
+        double round = 0.0;
+    } small_times, full_times;
     bool has_prev_sync_time = false;
     std::chrono::steady_clock::time_point prev_sync_end{};
     auto meta_evict_exp = [](const draft::TreeDraftMeta& m) noexcept {
@@ -795,7 +822,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int tree_m = k_max_decode_m;
         bool tree_spec_staged = false;
         if (is_tree && prop.tree_spec_evict_dev != nullptr && have_prev_tree_meta) {
-            tree_m = solo_draft_policy_.choose_solo_tree_rows(ema_exp_5, ema_exp_8, greedy_det);
+            if (prefer_small) tree_m = k_evict_tree_m;
+            else if (prefer_full) tree_m = k_max_decode_m;
+            else {
+                // Keep the stock prior until recent tree rounds show sustained progress.
+                const bool use_ratio = !feedback || (progress_samples >= 8 && progress >= 3.0);
+                tree_m = solo_draft_policy_.choose_solo_tree_rows(
+                    ema_exp_5, ema_exp_8, greedy_det, use_ratio ? lab_ratio : 0.0);
+            }
         }
         const bool want_cascade_probe =
             is_tree && cascade_cap >= 12 && pre_gate.allow_cascade &&
@@ -951,6 +985,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(key, allow_staged_ple_graph());
+            const double submit_ms = timer ? std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - verify_t0).count() : 0.0;
             if (state_->has_ple && !ple_uva) {
                 const auto slot_idx = static_cast<std::size_t>(tree_ple_slot);
                 state_->ple_consumed_event[slot_idx].record(stream_.get());
@@ -1002,8 +1038,19 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         round_ms = full_ms;
                     }
                 }
+                if (lab_stats && has_prev_sync_time && !is_cascade &&
+                    (tree_m == k_evict_tree_m || tree_m == k_max_decode_m)) {
+                    auto& sample = tree_m == k_evict_tree_m ? small_times : full_times;
+                    ++sample.count;
+                    sample.verify += verify_ms;
+                    sample.round += round_ms;
+                    if (timer) timer->collect(tree_m == k_evict_tree_m ? time5 : time8,
+                                              weights_->layers, submit_ms, verify_ms);
+                }
                 solo_draft_policy_.observe_cost(tree_m, round_ms);
             }
+            // The graph and peer work have completed. Reject stale stamps on the next hit.
+            if (timer) std::memset(timer->host, 0, sizeof(LabTime::Tick) * LabTime::count);
             prev_sync_end = sync_now;
             has_prev_sync_time = true;
             state_->step_in_in_flight = false;
@@ -1350,6 +1397,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 }
             }
         }
+        if (feedback && greedy_det && is_tree && !is_cascade) {
+            progress += 0.125 * (round_len - progress);
+            ++progress_samples;
+        }
         const int keep_round_acc = round_len - 1;
         if (round_len < raw_round_len && sampler.params.temperature > 0.0f && is_tree &&
             tree_head == StepHeadKind::pruned_topk) {
@@ -1450,10 +1501,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                          static_cast<std::size_t>(round_len)));
         }
         fence_pending_tree_spec_shadow();
+        if (timer) timer->mark(LabTime::draft, stream_.get());
         prop = drafter.advance(
             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
             nullptr, taps_dev, round_pos + 1, sampler.params.temperature, next_draft_seed(),
             stream_.get());
+        if (timer) timer->mark(LabTime::proposed, stream_.get());
         queue_tree_meta(prop);
         queue_tree_spec_shadow(prop);
 
@@ -1465,6 +1518,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
         }
     }
 
+    if (lab_stats) {
+        if (timer) {
+            time5.report(k_evict_tree_m);
+            time8.report(k_max_decode_m);
+        }
+        std::fprintf(stderr, "LABTREE %.3f %d %.6f %.6f %d %.6f %.6f\n", lab_ratio,
+                     small_times.count, small_times.verify, small_times.round,
+                     full_times.count, full_times.verify, full_times.round);
+    }
     return stats;
 }
 

@@ -160,7 +160,7 @@ class DraftCostModel {
     bool has_offloaded_experts() const noexcept { return has_offloaded_experts_; }
 
     int choose_solo_tree_rows(float exp_tokens_5, float exp_tokens_8,
-                              bool deterministic = false) const noexcept;
+                              bool deterministic = false, double measured_ratio = 0.0) const noexcept;
     int choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
                                  std::span<const float> step_probs = {},
                                  float exp_tokens_5 = 0.0f,

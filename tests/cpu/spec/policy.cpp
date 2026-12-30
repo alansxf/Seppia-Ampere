@@ -255,6 +255,14 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 
     SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.50f, 2.75f), 5);
     SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.50f, 4.20f), 8);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.0f, 2.2f, true, 1.125), 5);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.0f, 2.25f, true, 1.125), 8);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.0f, 2.4f, true, 1.125), 8);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(0.0f, 2.2f, true, 1.125), 8);
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.0f, 2.2f, false, 1.125),
+                   policy.choose_solo_tree_rows(2.0f, 2.2f, false));
+    SEPPIA_TEST_EQ(policy.choose_solo_tree_rows(2.0f, 2.2f, true, 3.0),
+                   policy.choose_solo_tree_rows(2.0f, 2.2f, true));
 
     SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.20f, 4.0f));
     SEPPIA_TEST_CHECK(policy.should_try_solo_cascade(0.55f, 5.2f));

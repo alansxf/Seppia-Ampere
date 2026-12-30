@@ -19,6 +19,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "remote_decode.h"
 #include "lora/fold_arena.h"
 #include "lora/lora.h"
 #include "models/common/adapter_stage.h"
@@ -2179,16 +2180,38 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             w.exl3_lru_disabled = true;
             continue;
         }
-        const int va_slots =
+        int va_slots =
             (cfg.kv_grow && cuda::vmm_supported() && lp.fetch_scratch_slots == 0)
                 ? experts
                 : lp.primary_vram_slots;
+        const bool use_remote = RemoteDecode::selected(static_cast<int>(il));
+        if (use_remote && cfg.kv_grow && lp.fetch_scratch_slots == 0 && cuda::vmm_supported()) {
+            const char* cap = std::getenv("SEPPIA_LAB_CAP");
+            if (cap && *cap) {
+                char* end = nullptr;
+                const long slots = std::strtol(cap, &end, 10);
+                SEPPIA_CHECK(!*end && slots >= 0 && slots <= experts, "invalid remote cache cap");
+                if (slots > 0)
+                    va_slots = std::clamp(static_cast<int>(slots), layer_floor_slots, va_slots);
+            }
+        }
         const auto b = w.moe_cache.add_layer(static_cast<int>(il), experts, va_slots,
                                            lp.fetch_scratch_slots, layer_floor_slots, cfg.kv_grow,
                                            moe.experts, moe.cache, w.moe_pinned, w.heap, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
+        }
+        if (use_remote) {
+            auto remote = std::make_shared<RemoteDecode>();
+            const char* timing = std::getenv("SEPPIA_LAB_PROFILE");
+            if (!w.lab_time && timing && (std::string(timing) == "1" || std::string(timing) == "gdn")) {
+                SEPPIA_CHECK(w.layers.size() <= LabTime::limit, "too many layers for lab timing");
+                w.lab_time = std::make_shared<LabTime>(std::string(timing) == "gdn");
+            }
+            remote->timer = w.lab_time.get();
+            remote->init(static_cast<int>(il), moe.cache, moe.experts);
+            w.layers[il].remote = std::move(remote);
         }
         vram += b;
         ++cached;

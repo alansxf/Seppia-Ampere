@@ -1223,4 +1223,66 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
         head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_dev, tree_depth_dev));
 }
 
+// The SM86 lab path is restricted to hidden=2048 and top_k=8.
+// Lay out each launch as contiguous BF16 activations, indices, then weights.
+__global__ void relay_pack_kernel(uint4* dst, const uint4* x, const int* ids,
+                                  const float* weights, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vectors = rows * 256;
+    if (i < vectors) {
+        dst[i] = x[i];
+    } else if (i - vectors < rows * 8) {
+        const int j = i - vectors;
+        reinterpret_cast<int*>(dst + vectors)[j] = ids[j];
+        reinterpret_cast<float*>(dst + vectors)[rows * 8 + j] = weights[j];
+    }
+}
+
+void relay_pack(void* dst, const void* x, const int* ids, const float* weights,
+                int rows, cudaStream_t stream) {
+    relay_pack_kernel<<<rows + 1, 256, 0, stream>>>(
+        static_cast<uint4*>(dst), static_cast<const uint4*>(x), ids, weights, rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Match s8tc_down_reduce_kernel's ordered sum and BF16 rounding.
+// One warp writes consecutive 8-byte groups into the pinned return buffer.
+__global__ void relay_reduce_kernel(uint2* dst, const float4* parts, const int* ids) {
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    float4 sum{};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int slot = row * 8 + j;
+        if (ids[slot] < 0) continue;
+        const float4 p = parts[slot * 512 + col];
+        sum.x = __fadd_rn(sum.x, p.x);
+        sum.y = __fadd_rn(sum.y, p.y);
+        sum.z = __fadd_rn(sum.z, p.z);
+        sum.w = __fadd_rn(sum.w, p.w);
+    }
+    const auto lo = __floats2bfloat162_rn(sum.x, sum.y);
+    const auto hi = __floats2bfloat162_rn(sum.z, sum.w);
+    dst[row * 512 + col] = make_uint2(
+        __bfloat16_as_ushort(lo.x) | (unsigned(__bfloat16_as_ushort(lo.y)) << 16),
+        __bfloat16_as_ushort(hi.x) | (unsigned(__bfloat16_as_ushort(hi.y)) << 16));
+}
+
+__global__ void lab_stamp_kernel(unsigned long long* dst) {
+    unsigned long long ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    *dst = ns;
+}
+
+void lab_stamp(unsigned long long* dst, cudaStream_t stream) {
+    lab_stamp_kernel<<<1, 1, 0, stream>>>(dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void relay_reduce(void* dst, const float* parts, const int* ids, int rows, cudaStream_t stream) {
+    relay_reduce_kernel<<<dim3(4, rows), 128, 0, stream>>>(
+        static_cast<uint2*>(dst), reinterpret_cast<const float4*>(parts), ids);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::qwen4::kernels_q4

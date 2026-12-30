@@ -181,6 +181,7 @@ class Loop {
         int neural_synced_pos = -1;
         int suffix_synced_pos = -1;
         bool is_prefilling = true;
+        bool short_detour = false;
         bool solo_spec_tried = false;
         bool hit_ctx_cap = false;
         const float* first_logits_dev = nullptr;
@@ -251,6 +252,7 @@ class Loop {
 
     struct IdleSlot0 {
         bool active = false;
+        bool short_detour = false;
         uint64_t tenant_ns = 0;
         int prompt_tokens = 0;
         int saved_split = 0;

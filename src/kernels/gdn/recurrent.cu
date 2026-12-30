@@ -6,6 +6,7 @@
 #include "kernels/common/pdl.cuh"
 
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 
 namespace seppia::kernels::gdn {
@@ -1201,7 +1202,12 @@ conv1d_recurrent_deferred_norm_gated_128_g16_kernel(
     pdl_trigger();
 }
 
-template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false>
+__global__ void prepare_plan_kernel(const TreeSpec* tree, int tokens, GdnTreePlan* dst) {
+    *dst = derive_gdn_tree_plan(*tree, tokens);
+}
+
+template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_deferred_fold = false,
+          bool k_reg_pair = false>
 __global__ void __launch_bounds__(k_c16_threads, 3)
 conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
@@ -1213,7 +1219,7 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
     const float* __restrict__ norm_w, __nv_bfloat16* __restrict__ out, int32_t* __restrict__ q8_qs,
     float2* __restrict__ q8_ds, int32_t* __restrict__ head_counters, int k_heads, int v_heads,
     int v_per_k, int tokens, float eps, const TreeSpec* __restrict__ tree_spec,
-    DeferredConvBufs banks, bool gate_silu) {
+    DeferredConvBufs banks, bool gate_silu, const GdnTreePlan* plan) {
     using V = VecTraits<128>;
     using Vec = typename V::Vec;
     constexpr int k_head_dim = 128;
@@ -1343,7 +1349,14 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
         }
     }
 
-    if (tid == 0) {
+    if (plan) {
+        if (tid == 0) {
+            s_load_slots_u64 = plan->load_slots_u64;
+            s_save_slots_u64 = plan->save_slots_u64;
+        }
+        if (tid < k_gdn_max_tree_nodes * 3)
+            s_gdn_anc[tid / 3][tid % 3] = plan->gdn_anc[tid / 3][tid % 3];
+    } else if (tid == 0) {
         uint64_t ld_u64 = 0ULL;
         uint64_t sv_u64 = 0ULL;
         derive_gdn_tree_plan_to(*tree_spec, tokens, ld_u64, sv_u64, s_gdn_anc);
@@ -1434,13 +1447,23 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
 
     constexpr int k_stack_slot_stride = k_c16_rec_warps * 2 * 32;
     const int stack_lane_off = (wid * 2) * 32 + lane;
+    // Each lane owns both rows. Keep slots 0 and 1 private and retain the
+    // third slot in the original FP32 layout, reusing the convolution buffer.
+    constexpr int reg_count = k_reg_pair ? 2 : 0;
+    Vec a0 = V::zero(), a1 = V::zero(), b0 = V::zero(), b1 = V::zero();
     if (wid < k_c16_rec_warps) {
         for (int t = 0; t < tokens; ++t) {
             if (t > 0) {
                 const int ld =
                     static_cast<int>(static_cast<int8_t>((load_slots_u64 >> (t * 8)) & 0xFFu));
-                if (ld >= 0) {
-                    const int base_off = ld * k_stack_slot_stride + stack_lane_off;
+                if (k_reg_pair && ld == 0) {
+                    s0 = a0;
+                    s1 = a1;
+                } else if (k_reg_pair && ld == 1) {
+                    s0 = b0;
+                    s1 = b1;
+                } else if (ld >= reg_count) {
+                    const int base_off = (ld - reg_count) * k_stack_slot_stride + stack_lane_off;
                     s0 = sm_dyn[base_off];
                     s1 = sm_dyn[base_off + 32];
                 }
@@ -1453,8 +1476,14 @@ conv1d_recurrent_deferred_norm_gated_128_tree_kernel(
                                   out + row_base + j0);
             const int sv =
                 static_cast<int>(static_cast<int8_t>((save_slots_u64 >> (t * 8)) & 0xFFu));
-            if (sv >= 0) {
-                const int base_off = sv * k_stack_slot_stride + stack_lane_off;
+            if (k_reg_pair && sv == 0) {
+                a0 = s0;
+                a1 = s1;
+            } else if (k_reg_pair && sv == 1) {
+                b0 = s0;
+                b1 = s1;
+            } else if (sv >= reg_count) {
+                const int base_off = (sv - reg_count) * k_stack_slot_stride + stack_lane_off;
                 sm_dyn[base_off] = s0;
                 sm_dyn[base_off + 32] = s1;
             }
@@ -2081,7 +2110,7 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
                         a_log, dt_bias, a_is_neg_exp, gate_stride, const_cast<float*>(rec_state_in),
                         z, eff_z_stride, norm_w, out, q8_qs, reinterpret_cast<float2*>(q8_ds),
                         head_counters, shape.k_heads, shape.v_heads, shape.v_per_k(), tokens,
-                        shape.rms_eps, tree_spec, empty_banks, shape.gate_act == GateAct::silu));
+                        shape.rms_eps, tree_spec, empty_banks, shape.gate_act == GateAct::silu, nullptr));
                 },
                 shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
             return emit_q8;
@@ -2104,7 +2133,8 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
     bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
-    const TreeSpec* tree_spec, const DeferredConvBufs& banks_in, cudaStream_t stream, int ba_stride) {
+    const TreeSpec* tree_spec, const DeferredConvBufs& banks_in, cudaStream_t stream, int ba_stride,
+    TreeLaunch launch) {
     SEPPIA_CHECK(shape.k_heads > 0 && shape.v_heads > 0 && (shape.v_heads % shape.k_heads) == 0,
                  "gdn::conv1d_recurrent_deferred_norm_gated_q8(banks): invalid head counts");
     SEPPIA_CHECK(shape.head_dim == 128 && shape.conv_k == 4,
@@ -2157,21 +2187,51 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     constexpr std::size_t k_tree_dyn_smem =
         static_cast<std::size_t>(k_gdn_max_tree_stack) * k_c16_rec_warps * 2 * 32 * sizeof(float4);
     for_bools(
-        [&](auto tiled_c, auto q8_c, auto evict_c) {
+        [&](auto tiled_c, auto q8_c, auto evict_c, auto reg_c) {
+            constexpr bool reg = decltype(reg_c)::value;
             auto fn = conv1d_recurrent_deferred_norm_gated_128_tree_kernel<
-                decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value, true>;
+                decltype(tiled_c)::value, decltype(q8_c)::value, decltype(evict_c)::value, true, reg>;
+            // sm_dyn is reused after the convolution barrier. Size for BOTH phases.
+            constexpr int conv_cols = 256 + k_c16_cta_rows;
+            constexpr size_t slot_bytes = k_c16_rec_warps * 2 * 32 * sizeof(float4);
+            constexpr size_t stack_bytes = k_tree_dyn_smem - (reg ? 2 * slot_bytes : 0);
+            const size_t hist_bytes = (tokens + 3) * conv_cols * sizeof(float);
+            const size_t dyn = hist_bytes > stack_bytes ? hist_bytes : stack_bytes;
             set_dynamic_smem_once(fn, k_tree_dyn_smem, true);
+            if (launch.report) {
+                static thread_local unsigned seen = 0;
+                if (!(seen & (1u << tokens))) {
+                    cudaFuncAttributes ainfo{};
+                    int blocks = 0, gpu = -1;
+                    CUDA_CHECK(cudaGetDevice(&gpu));
+                    CUDA_CHECK(cudaFuncGetAttributes(&ainfo, fn));
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &blocks, fn, k_c16_threads, dyn));
+                    std::fprintf(stderr, "LABGDN gpu=%d m=%d plan=%d slots=%d q8=%d heads=%d "
+                        "regs=%d local=%zu static=%zu dynamic=%zu blocks=%d\n",
+                        gpu, tokens, int(launch.plan != nullptr), launch.reg_slots, int(emit_q8),
+                        shape.v_heads, ainfo.numRegs, ainfo.localSizeBytes, ainfo.sharedSizeBytes,
+                        dyn, blocks);
+                    seen |= 1u << tokens;
+                }
+            }
             CUDA_CHECK(pdl_launch(
-                fn, grid, dim3(k_c16_threads), k_tree_dyn_smem, stream, use_pdl, qkv_raw,
+                fn, grid, dim3(k_c16_threads), dyn, stream, use_pdl, qkv_raw,
                 qkv_stride, conv_w, static_cast<const float*>(nullptr),
                 static_cast<__nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr), a, b,
                 a_log, dt_bias, a_is_neg_exp, gate_stride, rec_state, z, eff_z_stride, norm_w, out,
                 q8_qs, reinterpret_cast<float2*>(q8_ds), head_counters, shape.k_heads,
                 shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps, tree_spec, banks,
-                shape.gate_act == GateAct::silu));
+                shape.gate_act == GateAct::silu, launch.plan));
         },
-        shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2);
+        shape.head_map == HeadMap::tiled, emit_q8, !shape.persist_state_l2, launch.reg_slots == 2);
     return emit_q8;
+}
+
+void prepare_tree_plan(const TreeSpec* tree, int tokens, GdnTreePlan* dst, cudaStream_t stream) {
+    SEPPIA_CHECK(tree && dst && tokens > 0 && tokens <= k_gdn_max_tree_nodes, "invalid GDN plan");
+    prepare_plan_kernel<<<1, 1, 0, stream>>>(tree, tokens, dst);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void commit_rec_all_layers(const Shape& shape, const CommitLayerArgs* layers_dev, int num_layers,
